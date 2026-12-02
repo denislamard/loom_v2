@@ -58,8 +58,15 @@ def _view(app: ChatApp) -> View:
 
 
 def _shown(app: ChatApp, modal: type[Screen[Any]], selector: str) -> bool:
-    """La fenêtre est à l'écran et ses boutons sont montés : poussée, elle n'a pas encore composé ses enfants."""
-    return isinstance(app.screen, modal) and bool(app.screen.query(selector))
+    """La fenêtre est à l'écran et son bouton est monté **et placé** : on peut cliquer dessus.
+
+    Poussée, la fenêtre n'a pas encore composé ses enfants ; montés, ils n'ont pas encore de place à l'écran. Un clic
+    parti avant la mise en page vise la région vide du bouton, tombe à côté et ne fait rien (CI du 02/12, runner chargé).
+    """
+    if not isinstance(app.screen, modal):
+        return False
+    found = app.screen.query(selector)
+    return bool(found) and found.first().region.area > 0
 
 
 async def _to_deferred_question(app: ChatApp, pilot: Pilot[Any]) -> View:
