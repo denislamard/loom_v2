@@ -2,7 +2,9 @@
 
 Les versions sont listées de la plus récente à la plus ancienne. Une ligne marquée ⚠ change un comportement visible.
 
-## 2.0.28 - non publiée
+## 2.0.29 - non publiée
+
+## 2.0.28 - publiée
 
 ### Suppression d'une session depuis la console (docs/analyse-sessions-delete-console.md, lot 1)
 
