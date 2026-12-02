@@ -410,3 +410,79 @@ async def test_sessions_list_needs_read_and_is_audited(atelier: Build) -> None:
 def test_sessions_list_can_be_typed_in_the_listener() -> None:
     typed = console_cli.command_of('{"name": "sessions.list", "as_user": "dev", "args": {"limit": 2}}')
     assert (typed.name, typed.args) == ("sessions.list", {"limit": 2})
+
+
+# --- sessions.delete (docs/analyse-sessions-delete-console.md, lot 1) --------------------
+
+
+class Told:
+    """L'exportateur de la console, remplacé : les sessions dont il doit dire l'effacement (``session.deleted``)."""
+
+    def __init__(self) -> None:
+        self.deleted: list[tuple[str, str]] = []
+
+    async def session_deleted(self, tenant: str, session: str) -> None:
+        self.deleted.append((tenant, session))
+
+
+def delete(session: str, *, now: datetime, as_user: str = DEV, **more: Any) -> CommandPayload:
+    return command("sessions.delete", {"session_id": session}, as_user=as_user, now=now, **more)
+
+
+async def test_sessions_delete_removes_the_session_and_tells_the_console(atelier: Build) -> None:
+    async with mounted(atelier()) as (loom, executor, _, clock):
+        told = Told()
+        assert (await loom.run("demo", "12 fois 7 ?", session_id=SessionId("demo"), user=DEV)).ok
+        assert (await loom.run("demo", "3 fois 4 ?", session_id=SessionId("autre"), user=DEV)).ok
+        loom._console_exporter = cast("Any", told)  # pyright: ignore[reportPrivateUsage]
+        try:
+            result = await executor.execute(delete("demo", now=clock.now))
+        finally:
+            loom._console_exporter = None  # pyright: ignore[reportPrivateUsage]
+        assert result.outcome == "accepted", result
+        removed = cast("dict[str, Any]", result.result)
+        assert set(removed) == {"session_id", "events", "artifacts", "keys"}
+        assert removed["session_id"] == "demo" and removed["events"] > 0
+        assert [record.session_id for record in await loom.sessions()] == ["autre"]
+        assert told.deleted == [("default", "demo")], "la console efface sa copie à session.deleted"
+
+
+async def test_sessions_delete_checks_its_arguments(atelier: Build) -> None:
+    async with mounted(atelier()) as (_, executor, _, clock):
+        refused(await executor.execute(command("sessions.delete", {}, now=clock.now)), "invalid_args : session_id")
+        refused(await executor.execute(command("sessions.delete", {"session_id": ""}, now=clock.now)), "invalid_args : session_id")
+        refused(await executor.execute(command("sessions.delete", {"session_id": "s", "all": True}, now=clock.now)), "invalid_args : all")
+
+
+async def test_sessions_delete_needs_admin_and_is_audited(atelier: Build) -> None:
+    config = atelier()
+    async with mounted(config) as (loom, executor, _, clock):
+        assert (await loom.run("demo", "12 fois 7 ?", session_id=SessionId("demo"), user=DEV)).ok
+        refused(await executor.execute(delete("demo", as_user=READER, now=clock.now)), "AccessDenied")
+        assert [record.session_id for record in await loom.sessions()] == ["demo"], "la session reste"
+    (line,) = audited(config)
+    assert (line["access"], line["user"], line["via"], line["permission"]) == ("console", READER, GATEWAY, "admin")
+
+
+async def test_sessions_delete_replayed_gives_the_same_result_and_an_unknown_session_is_refused(atelier: Build) -> None:
+    async with mounted(atelier()) as (loom, executor, _, clock):
+        assert (await loom.run("demo", "12 fois 7 ?", session_id=SessionId("demo"), user=DEV)).ok
+        first = delete("demo", now=clock.now)
+        accepted = await executor.execute(first)
+        assert accepted.outcome == "accepted"
+        assert await executor.execute(first) == accepted, "rejouée : le résultat de la première fois, rien de plus (SD-6)"
+        refused(await executor.execute(delete("demo", now=clock.now)), "UnknownSession")
+        refused(await executor.execute(delete("jamais-vue", now=clock.now)), "UnknownSession")
+
+
+async def test_sessions_delete_removes_a_session_whose_run_waits(atelier: Build) -> None:
+    """S-2 A : comme le REST et la CLI, un run en pause n'empêche pas la suppression."""
+    async with mounted(atelier()) as (loom, executor, _, clock):
+        await paused(loom, "relance", "attend")
+        assert (await executor.execute(delete("attend", now=clock.now))).outcome == "accepted"
+        assert await loom.sessions() == []
+
+
+def test_sessions_delete_can_be_typed_in_the_listener() -> None:
+    typed = console_cli.command_of('{"name": "sessions.delete", "as_user": "dev", "args": {"session_id": "demo"}}')
+    assert (typed.name, typed.args) == ("sessions.delete", {"session_id": "demo"})

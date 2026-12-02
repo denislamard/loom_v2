@@ -42,6 +42,7 @@ pour elle :
     {"name": "run.cancel", "as_user": "dev", "args": {"run_id": "01a1…"}}
     {"name": "events.query", "as_user": "dev", "args": {"session_id": "s1", "limit": 5}}
     {"name": "sessions.list", "as_user": "dev", "args": {"limit": 2}}
+    {"name": "sessions.delete", "as_user": "dev", "args": {"session_id": "s1"}}
 """
 
 import argparse

@@ -11,7 +11,8 @@
         "file.get",
         "approval.file",
         "approval.preview",
-        "sessions.list"
+        "sessions.list",
+        "sessions.delete"
       ],
       "type": "string"
     },

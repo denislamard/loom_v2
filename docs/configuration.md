@@ -328,6 +328,8 @@ storage:
   retention: {events_days: 365}
 ```
 
+Le balayage se met à l'heure par la plateforme (crontab, ou `clevercloud/cron.json` chez Clever Cloud) : voir le chapitre 24 de `docs/howto/03-production.md`, « Mettre la rétention à l'heure ».
+
 ## `sessions`
 
 | Clé | Rôle et impact | Valeurs | Défaut | Exemple |

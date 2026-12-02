@@ -6327,11 +6327,42 @@ relance-2025                 30 événements   2025-03-02 11:00
 
 Seule la session de Dupont qui dépassait la borne est partie ; la session récente est gardée, et celles de Martin sont intactes, y compris la vieille (`relance-2025`), puisque son client a désactivé la règle.
 
+**Mettre la rétention à l'heure.** Loom n'efface rien de lui-même : c'est la plateforme qui lance `loom retention --yes`, une fois par nuit par exemple. Sur un serveur, une ligne de crontab dans le dossier du projet suffit (la sortie `--json` se garde dans les logs) :
+
+```text
+0 3 * * *  cd /srv/relance && /usr/local/bin/uv run --no-dev loom retention --yes --json >> /var/log/loom-retention.log 2>&1
+```
+
+Chez **Clever Cloud** (application Python, pas Docker : les crons n'y sont pas disponibles), la crontab se déclare dans le dépôt, dans `clevercloud/cron.json` :
+
+```json
+["0 2 * * * $ROOT/clevercloud/retention.sh"]
+```
+
+et le script, exécutable (`chmod +x`) et commité avec le reste :
+
+```bash
+#!/bin/bash -l
+# Rétention de loom (storage.retention), lancée par clevercloud/cron.json.
+# -l charge l'environnement de l'application (ses variables, uv dans le PATH).
+# Le cron tourne sur chaque instance : une seule fait le balayage.
+[[ "${INSTANCE_NUMBER:-0}" == "0" ]] || exit 0
+cd "$APP_HOME" && uv run --no-dev loom retention --yes --json
+```
+
+Trois règles de la plateforme, qui expliquent ce script :
+
+- `cron.json` est appelé avec des **chemins absolus** (`$ROOT` est remplacé par le dossier de l'application) et appelle le script **directement** : `/bin/bash $ROOT/…` sauterait la ligne `#!/bin/bash -l`, et les variables de l'application ne seraient pas chargées.
+- Le cron est installé **sur chaque instance** de l'application : sans le test sur `INSTANCE_NUMBER`, chaque instance balaierait. Ce ne serait pas grave (la seconde ne trouve plus rien), mais c'est du travail en double ; pendant un déploiement sans interruption, deux crons peuvent aussi se chevaucher quelques minutes.
+- Les serveurs sont en **UTC** : `0 2 * * *` tombe à 3 h à Paris en hiver, 4 h en été. La sortie du script part dans les logs de l'application (console ou `clever logs`).
+
+Sans `storage.retention.events_days` (ou avec `null`), la commande ne trouve rien à effacer : le cron tourne pour rien, et son rapport le dit (en texte, « aucune règle » pour chaque client).
+
 **À retenir.**
 
 - **L'unité est la session**, jugée sur sa dernière écriture. On n'efface jamais le début d'une session : elle part en entier (journal, fichiers, clés d'idempotence), par le même chemin que `sessions delete`.
 - La rétention ne **lit aucun contenu** : elle décide sur la marque de la session (client, session, rang, date). Elle fonctionne donc aussi sur un journal scellé dont la clé a disparu, là où la perte serait définitive.
-- **Rien ne s'efface tout seul.** `loom retention` est un essai à blanc ; `--yes` supprime. Et Loom n'a pas de cron : la commande se met à l'heure par la plateforme (même principe que `relance-matinale` au chapitre 23), par exemple une fois par nuit.
+- **Rien ne s'efface tout seul.** `loom retention` est un essai à blanc ; `--yes` supprime. Et Loom n'a pas de cron : la commande se met à l'heure par la plateforme (même principe que `relance-matinale` au chapitre 23), par exemple une fois par nuit — crontab ou `clevercloud/cron.json`, ci-dessus.
 - Le rapport donne son **prix** et la borne de chaque client. Dans l'essai à blanc, le nombre de fichiers et de clés effacés est inconnu : il ne se compte qu'en supprimant.
 - **Piège.** Une session « muette » plus longtemps que la borne part, **même si un run y attendait une approbation**. Une durée de rétention plus courte que le délai d'une approbation (chapitre 9) détruit des approbations en attente.
 - **Piège.** L'effacement porte sur ce que Loom contrôle. Les sauvegardes de la base, les anciens exports (en clair) et le système de fichiers restent à votre charge. Pour SQLite, Loom purge ce qu'il peut (`secure_delete`, puis `wal_checkpoint`) et avertit si un lecteur d'un autre process empêche de vider le fichier de journalisation ; les pages libérées avant cette version et les sauvegardes restent hors de portée.

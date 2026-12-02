@@ -4,6 +4,17 @@ Les versions sont listées de la plus récente à la plus ancienne. Une ligne ma
 
 ## 2.0.28 - non publiée
 
+### Suppression d'une session depuis la console (docs/analyse-sessions-delete-console.md, lot 1)
+
+- **Commande `sessions.delete`** (contrat 1, `{"session_id": "demo"}`) : supprime une session du client de la console, ses fichiers et ses clés, comme `DELETE /v1/sessions/{id}` (`Loom.delete_session`). Droits : `admin` pour l'utilisateur endossé ; un refus est écrit au journal d'audit. Résultat : `{"session_id", "events", "artifacts", "keys"}`. La console reçoit ensuite `session.deleted`, comme pour toute suppression. Rejouée sous le même `command_id`, elle rend le même résultat ; une session inconnue est refusée (`UnknownSession : …`, décision S-1 A) ; un run en pause n'empêche pas la suppression (S-2 A).
+- Un loom plus ancien ne connaît pas la commande : il répond `error` / `invalid_message`, sans résultat. La console ne doit l'envoyer qu'à une instance 2.0.28 ou plus (`hello.loom_version`).
+- Schéma `schemas/v1/message.command.json` régénéré ; `loom console listen` l'envoie telle qu'on la tape.
+- Essais : `tests/unit/test_console_commands.py`.
+
+### Rétention planifiée (docs/analyse-sessions-delete-console.md, lot 2)
+
+- **Documentation** : comment mettre `loom retention --yes` à l'heure, puisque loom ne tient aucun cron (décision L-2 A) : une ligne de crontab, ou chez Clever Cloud `clevercloud/cron.json` et un script `#!/bin/bash -l` qui ne balaie que sur l'instance 0, heure UTC (`docs/howto/03-production.md`, chapitre 24 ; renvoi depuis `docs/configuration.md`, `storage.retention`).
+
 ### Synchro du référentiel (docs/analyse_synchro_referentiel_conception.md, lots 3 et 4)
 
 - ⚠ **Sécurité de départ** en sécurité partagée (décision D-A) : `loom.yaml` peut déclarer rôles, utilisateurs et clés avec `security.source: console`. Elle sert sans cache valide et jusqu'à la première part reçue, avec un avertissement ; le cache la fait ignorer, avec un avertissement au démarrage. `SecurityConfig.seeded` le dit.

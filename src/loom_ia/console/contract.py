@@ -85,6 +85,7 @@ type CommandName = Literal[
     "approval.file",
     "approval.preview",
     "sessions.list",
+    "sessions.delete",
 ]
 """Commandes du contrat 1."""
 

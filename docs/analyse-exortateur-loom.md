@@ -62,6 +62,7 @@ Les fonctions du REST sont des méthodes de `Loom` (`access/api.py`), qui contr�
 | `question.answer` | `Loom.answer(run_id, *, answers, text, call_id, session_id, tenant_id, user)` | `answer` ; `UnknownQuestion` si rien n'attend (une deuxième réponse est refusée), `QuestionStale`, `InvalidAnswer` |
 | `approval.decide` | `Loom.approve(…)` / `Loom.reject(…)` | approbateurs figés, `self_approve`, `access.self_approval: false`, `amend` ; `ApprovalStale` |
 | `run.cancel` | `Loom.cancel(run_id, *, session_id, tenant_id, user)` | `cancel` sur l'agent |
+| `sessions.delete` (2.0.28) | `Loom.delete_session(session_id, *, tenant_id)` | `admin`, vérifié par l'exécuteur comme par `DELETE /v1/sessions/{id}` |
 
 **Aucune couche de service n'est à extraire.** Le canal n'ajoute aucune capacité que le REST n'offre pas (objectif 5 de la conception).
 
@@ -95,7 +96,7 @@ Les fonctions du REST sont des méthodes de `Loom` (`access/api.py`), qui contr�
 
 ## 5. Protocole — contrat 1
 
-> Le message `security`, la commande `sessions.list` (ajoutés au contrat 1 en 2.0.24) et l'envoi des runs non terminés au premier branchement sont décrits dans `docs/analyse-securite-hello.md`.
+> Le message `security`, la commande `sessions.list` (ajoutés au contrat 1 en 2.0.24) et l'envoi des runs non terminés au premier branchement sont décrits dans `docs/analyse-securite-hello.md`. La commande `sessions.delete` (ajoutée au contrat 1 en 2.0.28) est décrite dans `docs/analyse-sessions-delete-console.md`.
 
 ### 5.1 Enveloppe
 
@@ -138,6 +139,8 @@ Taille maximale d'une trame : `max_size` de `websockets`, borné dans la config 
 | `file.get` | `session_id`, `file` | `Loom.session_file` (cas 1) |
 | `approval.file` | `run_id`, `call_id`, `path`, `session_id` ? | `Loom.approval_file` (cas 2) |
 | `approval.preview` | `run_id`, `call_id`, `session_id` ? | `Loom.approval_preview` (cas 3) ; son `result` ajoute `warnings`, les avertissements du rendu |
+| `sessions.list` | `limit` ?, `after` ? | `Loom.sessions`, comme `GET /v1/sessions` ; `read` (`docs/analyse-securite-hello.md`) |
+| `sessions.delete` | `session_id` | `Loom.delete_session`, comme `DELETE /v1/sessions/{id}` ; `admin` ; son `result` dit ce qui est parti (`events`, `artifacts`, `keys`), et la console reçoit ensuite `session.deleted` (§ 6.8) ; rejouée, elle rend le même résultat |
 
 `command.result` : `{command_id, outcome: accepted | refused | error, reason?, result?}` (`result` : le `run_id`, les appels accordés…). Le déroulé remonte ensuite par les événements.
 
@@ -223,7 +226,7 @@ Pendant le rattrapage, le direct s'accumule dans la file ; un événement déjà
 - Débit : borné par `commands.rate` (commandes par minute) ; au-delà, `refused` (`rate_limited`).
 - Un `run.start` rejoué avec le même `run_id` (autre process après reconnexion) est refusé par le journal : D-10 tient même sans la table en mémoire.
 - Les refus sont **audités** comme ceux du REST (`access/audit.py`), avec `access: console` et `via` = la passerelle.
-- Motifs d'un `refused` : un code court, puis l'explication — `commands_disabled`, `rate_limited`, `expired`, `ttl_too_long`, `invalid_args`, `nothing_pending` (aucune demande en attente pour `approval.get`), `too_large` (au-delà de `files.max_size`) ; pour `approval.file` et `approval.preview`, ceux d'`ApprovalFileRefused` : `not_cited` (chemin que l'appel ne désigne pas), `unreadable` (introuvable, ou lien qui sort du dossier), `too_large`, `no_preview` (outil sans aperçu, ou appel qui n'écrit rien), `preview_failed`, `preview_timeout` ; sinon le nom de l'exception de `Loom` (`AccessDenied : …`, `UnknownRun : …`, `RunExists : …`).
+- Motifs d'un `refused` : un code court, puis l'explication — `commands_disabled`, `rate_limited`, `expired`, `ttl_too_long`, `invalid_args`, `nothing_pending` (aucune demande en attente pour `approval.get`), `too_large` (au-delà de `files.max_size`) ; pour `approval.file` et `approval.preview`, ceux d'`ApprovalFileRefused` : `not_cited` (chemin que l'appel ne désigne pas), `unreadable` (introuvable, ou lien qui sort du dossier), `too_large`, `no_preview` (outil sans aperçu, ou appel qui n'écrit rien), `preview_failed`, `preview_timeout` ; sinon le nom de l'exception de `Loom` (`AccessDenied : …`, `UnknownRun : …`, `RunExists : …`, `UnknownSession : …` pour un `sessions.delete` qui ne trouve rien à supprimer).
 - Chaque commande tourne dans sa propre tâche : une commande longue ne retient ni la réception ni l'export.
 
 ### 6.7 Fichiers et détail des approbations
@@ -261,7 +264,7 @@ Quatre lectures, chacune une méthode de `Loom` servie **à la fois par le REST 
 Le journal n'est pas seulement écrit : `Loom.delete_session` (RGPD, `loom sessions delete`, `DELETE /v1/sessions/{id}`) et `Loom.apply_retention` (`storage.retention`) l'effacent physiquement, sans trace. La console doit effacer sa copie.
 
 - **Message `session.deleted`** `{tenant, session}`, acquitté par la console comme un lot ; la session sort alors du curseur.
-- **Effacement dans le process qui porte le canal** (REST, rétention de `loom serve`) : envoyé tout de suite, depuis `delete_session`.
+- **Effacement dans le process qui porte le canal** (REST, commande `sessions.delete` de la console, rétention de `loom serve`) : envoyé tout de suite, depuis `delete_session`.
 - **Effacement dans un autre process** (`loom sessions delete` en ligne de commande, sans canal) : à chaque connexion, puis à intervalles réguliers, une session présente dans le curseur mais absente de `sessions()` est déclarée effacée.
 - Un `session.deleted` non acquitté est renvoyé à la connexion suivante : le curseur garde la session marquée « effacée » jusqu'à l'acquittement.
 

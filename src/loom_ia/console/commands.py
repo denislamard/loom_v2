@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Final, Literal
 from pydantic import AwareDatetime, Field, JsonValue, ValidationError
 
 from loom_ia.access import audit
-from loom_ia.access.api import ApprovalFileRefused
+from loom_ia.access.api import ApprovalFileRefused, UnknownSession
 from loom_ia.access.authz import AccessDenied, Actor
 from loom_ia.access.caller import Caller
 from loom_ia.config.console import ConsoleConfig
@@ -143,6 +143,18 @@ class SessionsListArgs(_Args):
 
     limit: int = Field(default=SESSIONS_LIMIT, ge=1, le=SESSIONS_MAX)
     after: str | None = None
+
+
+class SessionsDeleteArgs(_Args):
+    """``sessions.delete`` : supprime une session, ses fichiers et ses clés, comme ``DELETE /v1/sessions/{id}`` (RGPD).
+
+    docs/analyse-sessions-delete-console.md, SD-1 à SD-6.
+
+    Attributes:
+        session_id: La session, dans le client de la console.
+    """
+
+    session_id: SessionId = Field(min_length=1)
 
 
 class ApprovalGetArgs(_Args):
@@ -337,6 +349,8 @@ class CommandExecutor:
                 return await self._query(EventsQueryArgs.model_validate(command.args), actor)
             case "sessions.list":
                 return await self._sessions(SessionsListArgs.model_validate(command.args), actor)
+            case "sessions.delete":
+                return await self._delete(SessionsDeleteArgs.model_validate(command.args), actor)
             case "approval.get":
                 return await self._approvals(ApprovalGetArgs.model_validate(command.args), actor)
             case "file.get":
@@ -393,6 +407,18 @@ class CommandExecutor:
         last = page[-1] if page else None
         more = last is not None and len(remaining) > len(page)
         return {"sessions": found, "next": f"{last.updated_at.isoformat()}|{last.session_id}" if more and last is not None else None}
+
+    async def _delete(self, args: SessionsDeleteArgs, actor: Actor) -> JsonValue:
+        """Supprime une session et rend ce qui est parti ; la console reçoit ensuite ``session.deleted``, comme pour toute suppression.
+
+        Droits et refus du REST : ``admin`` (toute la session, tous ses agents), et ``UnknownSession`` quand rien
+        n'est parti (S-1 A). Une session dont un run n'est pas fini est supprimée quand même (S-2 A).
+        """
+        _require(Caller(actor=actor), "admin")
+        removed = await self._loom.delete_session(args.session_id, tenant_id=actor.tenant)
+        if not removed.events and not removed.artifacts and not removed.keys:
+            raise UnknownSession(args.session_id)
+        return removed.model_dump(mode="json")
 
     async def _approvals(self, args: ApprovalGetArgs, actor: Actor) -> JsonValue:
         details = await self._loom.approval_details(args.run_id, call_id=args.call_id, session_id=args.session_id, tenant_id=actor.tenant, user=actor)
