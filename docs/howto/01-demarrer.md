@@ -2026,6 +2026,8 @@ Run        : 01a12670-51b6-74ce-ac17-03d704d0bcbb
 Erreur     : Error code: 401 - {'type': 'error', 'error': {'type': 'authentication_error', 'message': 'invalid x-api-key'}, 'request_id': 'req_…'} (model.auth)
 ```
 
+Sortie relevée le 10/10/2026, avec le SDK `anthropic` 1.x. Depuis loom 2.0.29 (SDK `anthropic` 2.x), la clé part en `Authorization: Bearer` et non plus en `x-api-key` : le texte que l'API renvoie pour une clé refusée peut différer, il n'a pas été relevé à nouveau. Le statut (`failed`), la classe d'erreur (`model.auth`) et l'absence de nouvel essai ne changent pas.
+
 **Non exécuté ici :** le run avec une vraie clé. Avec une clé valide, la commande est :
 
 ```bash
@@ -2041,7 +2043,7 @@ Le résultat attendu, d'après le comportement du modèle simulé, a la même fo
 
 - **`api_key_env` est le nom d'une variable d'environnement, jamais la clé.** La configuration ne contient aucun secret.
 - **`max_tokens`** borne la sortie du modèle. Pour un modèle qui raisonne, la réflexion compte dans cette limite : prévoyez large.
-- **Le même `sdk: anthropic` sert les fournisseurs qui exposent l'API d'Anthropic** (MiniMax, par exemple) en ajoutant `base_url`.
+- **Le même `sdk: anthropic` sert les fournisseurs qui exposent l'API d'Anthropic** (MiniMax, Hetzner, par exemple) en ajoutant `base_url` : la clé y part en `Authorization: Bearer`, comme vers Anthropic.
 - **`params`** (dans `ModelSpec`) est transmis tel quel au fournisseur : `temperature`, par exemple.
 - **Évoqués ici, détaillés plus loin** : `cache: {system: true, tools: true, messages: true}` pose des points de cache de prompt (réservé à `sdk: anthropic`, refusé avec `sdk: openai` qui cache seul) ; `capabilities` (`tools`, `vision`, `thinking`, `native_json`, `context_window`…) déclare ce que le modèle sait faire et est contrôlé au chargement ; `timeouts`, `retry`, `circuit_breaker` et les modèles de secours (`fallbacks`) font l'objet du chapitre 15 dans [03-production.md](03-production.md).
 - **Piège : `loom validate` exige la variable.** Tant que `ANTHROPIC_API_KEY` n'existe pas dans votre environnement, `loom validate` échoue pour **tout** le projet, même pour les agents simulés (voir l'écart noté ci-dessous). Ce qui peut vous aider : pour une validation sans clé, exportez une valeur factice comme ci-dessus.

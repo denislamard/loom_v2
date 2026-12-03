@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Adaptateur ``sdk: anthropic`` : API Messages, en streaming (fonctions B1 et B8).
 
-Sert aussi les fournisseurs compatibles (MiniMax…) via ``base_url`` ; sans
+Sert aussi les fournisseurs compatibles (MiniMax, Hetzner…) via ``base_url`` ; sans
 lui, l'adresse officielle d'Anthropic, quelle que soit ``ANTHROPIC_BASE_URL``.
+
+SDK 2.x (docs/analyse-sdk-anthropic-2.md) : la clé part en ``Authorization: Bearer``,
+vers l'API officielle comme vers un fournisseur compatible (décision D-2), avec la
+version d'API ``2026-10-21`` (D-3). La télémétrie OpenTelemetry du SDK est coupée
+(D-1) : ni span du SDK, ni ``traceparent`` vers le fournisseur ; les spans d'un
+appel sont ceux de loom.
 
 Traduction des messages :
 
@@ -124,14 +130,15 @@ def _own_headers(api_key: str) -> dict[str, str]:
 
     Comme ``base_url``, ce que le client envoie vient de la config seule : un
     en-tête de l'environnement du process passerait sinon pour tous les clients,
-    et ``x-api-key`` y remplacerait la clé du client. La clé est donc reposée
-    telle quelle, et tout autre en-tête de la variable est omis.
+    et ``Authorization`` y remplacerait la clé du client, ou la retirerait. Tout
+    en-tête de la variable est omis, sauf ``Authorization``, reposé à la clé du
+    client (``Bearer``, comme le SDK l'envoie) ; ``X-Api-Key`` est donc omis lui
+    aussi (docs/analyse-sdk-anthropic-2.md, règle A-2).
     """
     headers: dict[str, object] = {}
     for name in custom_header_names(CUSTOM_HEADERS_ENV):
-        headers[name] = anthropic.Omit()
-    if "x-api-key" in {name.lower() for name in headers}:
-        headers["X-Api-Key"] = api_key
+        # Sous le nom même de la variable : c'est lui que le SDK fusionne avec ces en-têtes.
+        headers[name] = f"Bearer {api_key}" if name.lower() == "authorization" else anthropic.Omit()
     # ``Omit`` est compris des en-têtes du SDK, que son annotation ne dit pas.
     return cast(dict[str, str], headers)
 
@@ -150,8 +157,11 @@ class AnthropicModel:
 
         L'adresse vient de ``base_url``, à défaut celle de l'API officielle : le SDK
         ne lit pas ``ANTHROPIC_BASE_URL``. Les en-têtes que l'environnement ajouterait sont
-        omis (``ANTHROPIC_CUSTOM_HEADERS``), le délai total est ``timeouts.total``. Sans
-        ``api_key_env``, aucune clé n'est envoyée : un 401 le dira.
+        omis (``ANTHROPIC_CUSTOM_HEADERS``), le délai total est ``timeouts.total``. La clé
+        étant toujours donnée, le SDK n'en cherche pas d'autre (``ANTHROPIC_API_KEY``,
+        ``ANTHROPIC_AUTH_TOKEN``, profils). Sa télémétrie OpenTelemetry est coupée, et avec
+        elle les variables ``ANTHROPIC_OPEN_TELEMETRY*``. Sans ``api_key_env``, aucune clé
+        n'est envoyée : un 401 le dira.
 
         Args:
             spec: Le modèle déclaré.
@@ -169,6 +179,7 @@ class AnthropicModel:
             max_retries=0,
             timeout=spec.timeouts.total,
             http_client=http_client,
+            open_telemetry=False,
         )
 
     @property
@@ -309,7 +320,14 @@ def to_anthropic_messages(
             if neutral.cache_breakpoint and marks is not None:
                 marks.append((len(turns) - 1, len(content)))
             content.append(block)
-    return [{"role": role, "content": content} for role, content in turns]
+    return [_message(role, content) for role, content in turns]
+
+
+def _message(role: _Role, content: list[sdk.ContentBlockParam]) -> sdk.MessageParam:
+    """Un message de l'API, son rôle écrit en littéral : ``MessageParam`` est une union par rôle (SDK 2.x)."""
+    if role == "user":
+        return {"role": "user", "content": content}
+    return {"role": "assistant", "content": content}
 
 
 def _trailing_state(messages: Sequence[Message]) -> int | None:

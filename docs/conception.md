@@ -820,7 +820,7 @@ models:
 ```
 
 - `api: responses` permet de renvoyer le raisonnement chiffré ; `chat` couvre les fournisseurs compatibles (Together, vLLM, Ollama).
-- Les SDK sont des extras (`loom-ia[anthropic]`, `loom-ia[openai]`), importés à la demande, et n'apparaissent que dans leur adaptateur. Les variables d'environnement des SDK ne s'imposent pas au client : les en-têtes qu'elles portent (`ANTHROPIC_CUSTOM_HEADERS`, `OPENAI_ORG_ID`…) sont neutralisés à la construction, et `x-api-key` / `Authorization` sont épinglés à la clé du client (en multi-clients, la clé et la facturation du process ne s'imposent jamais).
+- Les SDK sont des extras (`loom-ia[anthropic]`, `loom-ia[openai]`), importés à la demande, et n'apparaissent que dans leur adaptateur. Les variables d'environnement des SDK ne s'imposent pas au client : les en-têtes qu'elles portent (`ANTHROPIC_CUSTOM_HEADERS`, `OPENAI_ORG_ID`…) sont neutralisés à la construction, et `Authorization` est épinglé à la clé du client (en multi-clients, la clé et la facturation du process ne s'imposent jamais). Le SDK `anthropic` 2.x (loom 2.0.29) porte sa clé en `Authorization: Bearer`, comme celui d'OpenAI ; `x-api-key` n'est plus envoyé. Sa télémétrie OpenTelemetry est coupée (`open_telemetry=False`) : ni span du SDK ni `traceparent` vers le fournisseur, seuls les spans de loom existent (docs/analyse-sdk-anthropic-2.md).
 - Leurs retries internes sont désactivés (`max_retries=0`) : une seule politique de retry, celle de loom-ia.
 - Chaque adaptateur a des tests de contrat avec des réponses HTTP enregistrées (`httpx2.MockTransport`, passé au SDK par `http_client`).
 

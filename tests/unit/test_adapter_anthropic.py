@@ -200,7 +200,10 @@ async def test_stream_is_read_in_order() -> None:
     assert repr(model) == "AnthropicModel('CLAUDE', model='claude-test')"
     sent = server.requests[0]
     assert sent.url == "https://anthropic.test/v1/messages"
-    assert sent.headers["x-api-key"] == "sk-test"
+    # SDK 2.x : la clé en Bearer, la version d'API 2026-10-21 (docs/analyse-sdk-anthropic-2.md, A-1, A-5).
+    assert sent.headers.get_list("authorization") == ["Bearer sk-test"]
+    assert "x-api-key" not in sent.headers
+    assert sent.headers["anthropic-version"] == "2026-10-21"
     await model.aclose()
 
 
@@ -653,17 +656,63 @@ async def test_official_address_without_base_url(monkeypatch: pytest.MonkeyPatch
     assert str(server.requests[0].url) == "https://api.anthropic.com/v1/messages"
 
 
-async def test_environment_headers_do_not_reach_the_provider(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.mark.parametrize("authorization", ["Authorization", "AUTHORIZATION", "authorization"])
+async def test_environment_headers_do_not_reach_the_provider(monkeypatch: pytest.MonkeyPatch, authorization: str) -> None:
     # La config décide seule de ce qui part : ni en-tête de l'environnement du
-    # process, ni sa clé à la place de celle du client.
-    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-API-KEY: cle-du-process\nX-Env: oui\nsans deux-points")
+    # process, ni sa clé à la place de celle du client, ni la clé retirée (A-2).
+    headers = f"{authorization}: Bearer cle-du-process\nX-API-KEY: cle-du-process\nX-Env: oui\nsans deux-points"
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", headers)
     server = Server(streamed(start(), *end("end_turn")))
     await complete(server.model(), request())
     sent = server.requests[0].headers
-    assert sent.get_list("x-api-key") == ["sk-test"]
+    assert sent.get_list("authorization") == ["Bearer sk-test"]
+    assert "x-api-key" not in sent
     assert "x-env" not in sent
+
+
+async def test_environment_credentials_do_not_replace_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    # La clé est toujours donnée au SDK : il ne cherche pas la sienne dans l'environnement (A-4).
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "cle-du-process")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "jeton-du-process")
+    server = Server(streamed(start(), *end("end_turn")))
+    await complete(server.model(), request())
+    assert server.requests[0].headers.get_list("authorization") == ["Bearer sk-test"]
+
+
+async def test_the_sdk_neither_traces_nor_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Le SDK 2.x crée un span par appel et pose `traceparent` vers le fournisseur dès
+    # qu'un TracerProvider global existe ; loom le coupe (A-3, décision D-1).
+    pytest.importorskip("opentelemetry.sdk", reason="extra 'otel' absent")
+    import anthropic
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
+    monkeypatch.setenv("ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE", "content")
+    server = Server(streamed(start(), *end("end_turn")), streamed(start(), *end("end_turn")))
+
+    # Témoin : le client du SDK tel quel trace l'appel et propage la trace.
+    bare = anthropic.AsyncAnthropic(
+        api_key="sk-test",
+        base_url="https://anthropic.test",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(server.handle)),
+    )
+    async with await bare.messages.create(model="claude-test", max_tokens=8, messages=[{"role": "user", "content": "?"}], stream=True) as events:
+        async for _ in events:
+            pass
+    await bare.close()
+    assert exporter.get_finished_spans() and "traceparent" in server.requests[0].headers
+    exporter.clear()
+
+    await complete(server.model(), request())
+    assert exporter.get_finished_spans() == ()
+    assert "traceparent" not in server.requests[1].headers
 
 
 async def test_images_are_sent_in_base64() -> None:

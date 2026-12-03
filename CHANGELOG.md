@@ -4,6 +4,18 @@ Les versions sont listées de la plus récente à la plus ancienne. Une ligne ma
 
 ## 2.0.29 - non publiée
 
+### SDK `anthropic` 2.x (docs/analyse-sdk-anthropic-2.md, lots 1 et 2)
+
+- ⚠ **Extra `anthropic` : `anthropic>=2.16,<3`** (`<2` avant). Un projet qui doit garder le SDK 1.x reste sur loom-ia 2.0.28.
+- ⚠ **Clé en `Authorization: Bearer`** pour `sdk: anthropic`, vers l'API officielle comme vers un fournisseur compatible (décision D-2 A) : `x-api-key` n'est plus envoyé. Les fournisseurs compatibles qui ne lisent que le Bearer marchent désormais avec `sdk: anthropic` (Hetzner : `401 unauthorized` avant ; MiniMax lit les deux).
+- ⚠ **Version d'API `2026-10-21`** (D-3 A) : l'API d'Anthropic refuse `temperature`, `top_p` et `top_k` (400, même à leur valeur par défaut), un bloc `document` dans un message `assistant`, et des `citations` non vides dans un bloc `text` d'un message `user`. loom transmet `params` tel quel ; une telle requête échoue en `model.invalid_request`, sans nouvel essai (D-5 A).
+- **`ANTHROPIC_CUSTOM_HEADERS`** : un `Authorization` qu'il porte est remplacé par la clé du client, tout autre en-tête est omis (`X-Api-Key` compris). Avec le SDK 2.x sans ce correctif, un `Authorization` de l'environnement aurait fait partir la requête sans clé.
+- **Télémétrie du SDK coupée** (D-1 A) : `open_telemetry=False`, ni span `anthropic.messages.create` ni en-tête `traceparent` vers le fournisseur, même quand l'application hôte pose un `TracerProvider` global ; les variables `ANTHROPIC_OPEN_TELEMETRY*` sont sans effet. Les spans d'un appel restent ceux de loom.
+- **Inchangé** : la clé vient toujours de `api_key_env` ; `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, les profils et la fédération d'identité du SDK ne sont jamais lus. Dans `model.exchanged`, `authorization` vaut `[retiré]`, comme `x-api-key` avant.
+- Dépendance nouvelle pour l'extra : `opentelemetry-api` (tirée par le SDK, sans exportateur).
+- Essais : `tests/unit/test_adapter_anthropic.py` (Bearer, version d'API, en-têtes et identifiants de l'environnement, télémétrie), `tests/unit/test_echanges.py`. `loom-chat/uv.lock` suit.
+- **Documentation** : `docs/configuration.md` (`base_url`, `params`), `docs/conception.md`, `docs/howto/01-demarrer.md`.
+
 ## 2.0.28 - publiée
 
 ### Suppression d'une session depuis la console (docs/analyse-sessions-delete-console.md, lot 1)

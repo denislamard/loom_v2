@@ -372,7 +372,8 @@ async def test_an_anthropic_model_with_the_capture_keeps_its_exchanges() -> None
     assert isinstance(seen[-1], ModelResponse) and seen[-1].message.text == "Oui"
     for echange in echanges:
         assert "sk-ant-secret" not in echange.model_dump_json()
-        assert echange.request_headers["x-api-key"] == REMOVED
+        # SDK 2.x : la clé part en Bearer, et l'en-tête est retiré comme l'était x-api-key (A-7).
+        assert echange.request_headers["authorization"] == REMOVED and "x-api-key" not in echange.request_headers
         assert json.loads(echange.request_body)["model"] == "claude-test"
         assert echange.provider == "anthropic" and not echange.synthetic
     assert "overloaded_error" in echanges[0].response_body
