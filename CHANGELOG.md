@@ -2,7 +2,7 @@
 
 Les versions sont listées de la plus récente à la plus ancienne. Une ligne marquée ⚠ change un comportement visible.
 
-## 2.0.29 - non publiée
+## 2.0.29 - publiée
 
 ### SDK `anthropic` 2.x (docs/analyse-sdk-anthropic-2.md, lots 1 et 2)
 
