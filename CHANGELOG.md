@@ -2,7 +2,18 @@
 
 Les versions sont listées de la plus récente à la plus ancienne. Une ligne marquée ⚠ change un comportement visible.
 
-## 2.0.30 - non publiée
+## 2.0.30 - publiée
+
+### Sécurité partagée : part du jour et âge de la part gardée (référentiel des utilisateurs de Heddlo, lot 6)
+
+- ⚠ **Un utilisateur inconnu attend la part du jour**, en librairie et en sécurité partagée (`security.source: console`). La console envoie sa part à chaque connexion ; un appel qui nomme son utilisateur (`run(user=…)`, `stream`, `resume`, `result`, `session`, `cancel`, `approve`, `reject`, `answer`, `submit`, `trigger`, détail et fichiers d'une approbation) pouvait arriver avant elle et être refusé sur la part gardée, alors que l'utilisateur venait d'être créé dans la console. Quand le canal vient d'être lancé (`start_console()`) ou de se connecter et que cette part n'est pas encore arrivée, l'appel l'attend, au plus `FRESH_PART_TIMEOUT` (5 s) comptées depuis le lancement ou la connexion, et non depuis l'appel. La part arrivée, appliquée ou refusée, l'attente s'arrête. Passé le délai, le refus est immédiat, comme avant : une console injoignable ne retarde les refus que pendant les 5 premières secondes.
+- **Inchangé** : un utilisateur connu n'attend jamais ; les accès REST et MCP non plus (leur acteur est résolu avant, par la clé d'API ou la passerelle), ni `can()`, ni une instance en sécurité locale, ni une instance dont le canal n'est pas lancé. Le message du refus est le même. La part gardée sert toujours sans limite de durée (choix 2 A de l'analyse d'impact) ; aucune clé de configuration nouvelle.
+- **Le journal dit l'âge de la part appliquée.** Au démarrage : `Sécurité partagée : version 12 relue du cache, gardée depuis 2 j 3 h (2026-12-23 09:14 UTC)`. Au refus d'un utilisateur que la console n'a pas confirmé sur la connexion en cours, un avertissement : `utilisateur 'lea' inconnu de la version 12, appliquée il y a 2 j 3 h ; dernière part reçue de la console il y a 40 min` (ou `aucune part reçue de la console depuis le démarrage`, ou `canal vers la console non lancé`). L'attente, elle, est dite en INFO.
+- **`Loom.security_applied_at` et `Loom.security_heard_at`** : quand la part appliquée l'a été (à sa réception, ou à l'écriture du cache dont elle est relue) et quand la console a envoyé une part à ce process pour la dernière fois. `SecurityCache.written_at()` et `SharedSecurity.applied_at` les alimentent au démarrage.
+- `wait_for_console_part` : sa documentation dit ce qu'elle fait, attendre la première part depuis le lancement du canal, et non une part « sur la connexion en cours ».
+- Essais : `tests/unit/test_console_shared.py` (attente puis part, utilisateur connu, console injoignable, part du jour refusée, reconnexion, sécurité locale, canal non lancé, `can()`, âge de la part relue du cache).
+- **Documentation** : `docs/configuration.md`, « La part gardée et la part du jour ».
+- Version : `pyproject.toml`, `loom-chat/pyproject.toml` (`loom-ia[anthropic,console]==2.0.30`) et les deux `uv.lock` passent à 2.0.30.
 
 ### Documentation
 

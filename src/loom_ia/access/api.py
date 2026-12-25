@@ -1822,6 +1822,13 @@ class Loom:
             self._security_ready.set()
         self._console_part_seen = asyncio.Event()
         self._console_refusal: str | None = None
+        # La part du jour : celle que la console envoie à chaque connexion. Un appel au nom d'un
+        # utilisateur inconnu l'attend tant que la fenêtre ouverte au lancement du canal ou à la
+        # connexion n'est pas passée (``FRESH_PART_TIMEOUT``, horloge de la boucle).
+        self._console_fresh = asyncio.Event()
+        self._console_window: float | None = None
+        self._security_applied_at: datetime | None = shared.applied_at
+        self._security_heard_at: datetime | None = None
         # Un agent monté par client : ses modèles, ses secrets et ses
         # connexions MCP ne sont pas ceux du voisin.
         self._built: dict[tuple[str, TenantId], Agent] = {}
@@ -2025,6 +2032,7 @@ class Loom:
             asyncio.create_task(exporter.run(), name="loom-console-export"),
             asyncio.create_task(channel.run(), name="loom-console"),
         ]
+        self._expect_fresh_part()
         if shared:
             await self._first_part(console.url or "")
         return True
@@ -2067,7 +2075,11 @@ class Loom:
             logger.warning("Sécurité partagée : %s — aucun utilisateur, toute action est refusée jusqu'à la première part", cause)
 
     async def wait_for_console_part(self, seconds: float) -> None:
-        """Attend au plus ``seconds`` qu'une part de la console soit reçue ou refusée sur la connexion en cours.
+        """Attend au plus ``seconds`` la première part de la console, reçue ou refusée, depuis le lancement du canal.
+
+        Une fois cette première part vue, l'appel rend la main tout de suite, même après une
+        reconnexion : la part du jour d'une connexion neuve, elle, est attendue par les appels
+        qui nomment un utilisateur inconnu (``_acting``).
 
         Args:
             seconds: Le délai, en secondes.
@@ -2085,6 +2097,16 @@ class Loom:
     def security_part(self) -> SecuritySyncPayload | None:
         """La part de la console appliquée, en sécurité partagée ; ``None`` sinon, ou avant la première."""
         return self._security_part
+
+    @property
+    def security_applied_at(self) -> datetime | None:
+        """Quand la part appliquée l'a été : à sa réception, ou à l'écriture du cache dont elle est relue ; ``None`` sans part."""
+        return self._security_applied_at
+
+    @property
+    def security_heard_at(self) -> datetime | None:
+        """Quand la console a envoyé une part à ce process pour la dernière fois, nouvelle, identique ou refusée ; ``None`` depuis son démarrage sans elle."""
+        return self._security_heard_at
 
     def apply_security(self, part: SecuritySyncPayload) -> Received:
         """Applique à chaud une part de la console : chaque accès s'en sert dès l'appel suivant.
@@ -2109,6 +2131,7 @@ class Loom:
 
         previous = self._security_part
         received = compared(previous, part)
+        self._security_heard_at = datetime.now(UTC)
         if received == "same":
             return received
         self._config = applied(self._config, part)
@@ -2122,6 +2145,7 @@ class Loom:
         elif previous is not None and received == "rewritten":
             logger.warning("Sécurité partagée : version %d reçue avec un autre contenu que celle appliquée — appliquée, la console fait foi", part.version)
         self._security_part = part
+        self._security_applied_at = self._security_heard_at
         if self._security_cache is not None:
             self._security_cache.write(part)
         self._security_ready.set()
@@ -2137,13 +2161,16 @@ class Loom:
             self.apply_security(part)
         except PartRefused as error:
             self._console_refusal = str(error)
+            self._security_heard_at = datetime.now(UTC)
             self._console_part_seen.set()
+            self._console_fresh.set()
             logger.warning("Sécurité partagée : part version %d refusée, %s — %s", part.version, self._kept_security(), error)
             if channel is not None:
                 await channel.send(ErrorPayload(code="invalid_message", message=str(error), about=envelope.id))
             return
         self._console_refusal = None
         self._console_part_seen.set()
+        self._console_fresh.set()
         if channel is not None and console is not None:
             await channel.send(self._confirmation(console, part))
 
@@ -2160,9 +2187,58 @@ class Loom:
         return security_payload(self._config.security, self._console_agents(console), console, version=part.version, part_fingerprint=part.fingerprint)
 
     def _console_connected(self) -> None:
-        """Une connexion neuve vers la console : l'exportateur rattrape ce qui n'est pas acquitté."""
+        """Une connexion neuve vers la console : sa part du jour est attendue, et l'exportateur rattrape ce qui n'est pas acquitté."""
+        self._expect_fresh_part()
         if self._console_exporter is not None:
             self._console_exporter.connected()
+
+    def _expect_fresh_part(self) -> None:
+        """Ouvre l'attente de la part du jour, que la console envoie à chaque connexion (sécurité partagée)."""
+        if self._config.security.source != "console":
+            return
+        from loom_ia.console.shared import FRESH_PART_TIMEOUT
+
+        self._console_fresh.clear()
+        self._console_window = asyncio.get_running_loop().time() + FRESH_PART_TIMEOUT
+
+    async def _fresh_part(self, user: str) -> bool:
+        """Attend la part du jour pour un utilisateur inconnu, si elle est en route ; vrai si elle est arrivée.
+
+        Elle est en route quand le canal vient d'être lancé ou de se connecter et que la console n'a
+        pas encore envoyé sa part sur cette connexion. L'attente s'arrête à l'échéance de cette
+        fenêtre, comptée depuis le lancement ou la connexion et non depuis l'appel : un canal
+        qui n'aboutit pas ne retarde les refus que pendant ``FRESH_PART_TIMEOUT`` secondes.
+        """
+        window = self._console_window
+        if window is None or self._console is None or self._console_fresh.is_set():
+            return False
+        left = window - asyncio.get_running_loop().time()
+        if left <= 0:
+            return False
+        logger.info("Sécurité partagée : utilisateur %r inconnu de la part appliquée — part du jour de la console attendue, %.1f s au plus", user, left)
+        try:
+            async with asyncio.timeout(left):
+                await self._console_fresh.wait()
+        except TimeoutError:
+            return False
+        return True
+
+    def _say_kept_part(self, user: str) -> None:
+        """Dit l'âge de la part sur laquelle un utilisateur est refusé, quand la console ne l'a pas confirmée sur la connexion en cours."""
+        part, console = self._security_part, self._console
+        if part is None or (console is not None and console.connected and self._console_fresh.is_set()):
+            return
+        from loom_ia.console.shared import age_said
+
+        now = datetime.now(UTC)
+        applied = "" if self._security_applied_at is None else f", appliquée il y a {age_said((now - self._security_applied_at).total_seconds())}"
+        if console is None:
+            heard = "canal vers la console non lancé"
+        elif self._security_heard_at is None:
+            heard = "aucune part reçue de la console depuis le démarrage"
+        else:
+            heard = f"dernière part reçue de la console il y a {age_said((now - self._security_heard_at).total_seconds())}"
+        logger.warning("Sécurité partagée : utilisateur %r inconnu de la version %d%s ; %s", user, part.version, applied, heard)
 
     async def _console_message(self, envelope: Envelope, payload: ConsolePayload) -> None:
         """Ce que la console envoie : les acquittements à l'exportateur, les commandes à l'exécuteur, chacune dans sa tâche."""
@@ -2291,7 +2367,8 @@ class Loom:
         - Toute autre permission : sur l'agent nommé (``agent``), ou sur celui
           du run (``run_id``) ; sans l'un ni l'autre, hors de tout agent.
 
-        Un utilisateur inconnu ne peut rien ; un run inconnu lève ``UnknownRun``.
+        Un utilisateur inconnu ne peut rien, et la réponse est immédiate : seules les méthodes qui
+        agissent attendent la part du jour de la console (``_acting``). Un run inconnu lève ``UnknownRun``.
         """
         if permission == "self_approve":
             raise ValueError("self_approve se déduit du lanceur du run : demander 'approve' sur ce run")
@@ -2336,6 +2413,25 @@ class Loom:
         """
         if isinstance(user, Actor):
             return user
+        return Actor.of(self.config.security, user)
+
+    async def _acting(self, user: str | Actor) -> Actor:
+        """L'acteur d'un appel de la librairie ; un utilisateur inconnu attend d'abord la part du jour, si elle est en route.
+
+        En sécurité partagée, la console envoie sa part à chaque connexion. Un appel qui nomme un
+        utilisateur créé pendant que l'instance était arrêtée ou coupée de la console peut arriver
+        avant elle : il l'attend (``_fresh_part``) au lieu d'être refusé sur la part gardée. Passé ce
+        court délai, ou hors de lui, le refus est celui de ``_actor``, et le journal dit l'âge de
+        la part gardée. Un ``Actor`` déjà résolu par un accès (clé d'API, passerelle) n'attend jamais.
+        """
+        if isinstance(user, Actor):
+            return user
+        try:
+            return Actor.of(self.config.security, user)
+        except AccessDenied:
+            if not await self._fresh_part(user):
+                self._say_kept_part(user)
+                raise
         return Actor.of(self.config.security, user)
 
     def _in_line(
@@ -2457,7 +2553,7 @@ class Loom:
         approbation) alors que le run est écrit ne fait pas échouer l'appel : la
         panne est journalisée (ERROR) et le résultat est celui du run.
         """
-        actor = None if isinstance(user, Unchecked) else self._actor(user)
+        actor = None if isinstance(user, Unchecked) else await self._acting(user)
         caller, who = await self._admitted(agent, context, tenant, actor)
         approver, answerer = self._in_line(actor, agent, approver, answerer)
         ctx = self.context(agent, who.id, on_chunk=on_chunk, approver=approver, answerer=answerer)
@@ -2635,7 +2731,7 @@ class Loom:
         async def on_chunk(chunk: ModelChunk) -> None:
             items.put_nowait(chunk)
 
-        actor = self._actor(user)
+        actor = await self._acting(user)
         caller, who = await self._admitted(agent, context, tenant, actor)
         approver, answerer = self._in_line(actor, agent, approver, answerer)
         ctx = self.context(agent, who.id, on_chunk=on_chunk, approver=approver, answerer=answerer)
@@ -2698,7 +2794,7 @@ class Loom:
         ``user`` : reprendre, c'est faire tourner l'agent — ``run`` sur lui,
         chez son client. ``AccessDenied`` sinon.
         """
-        actor = self._actor(user)
+        actor = await self._acting(user)
         tenant_id = tenant_id or actor.tenant
         state = await self.state(run_id, session_id=session_id, tenant_id=tenant_id)
         self._require_on_run(actor, "run", state)
@@ -3086,7 +3182,7 @@ class Loom:
         result = RunResult.of(fold(events, run_id), events)
         if user is None:
             return result
-        return self._for_caller(result, self._actor(user), events, tenant)
+        return self._for_caller(result, await self._acting(user), events, tenant)
 
     async def consumption(
         self,
@@ -3241,7 +3337,7 @@ class Loom:
         states = _run_states(events)
         approvals = tuple(approval for state in states for approval in state.awaiting)
         questions = tuple(question for state in states for question in state.asking)
-        reader = None if user is None else self._actor(user)
+        reader = None if user is None else await self._acting(user)
         return SessionInfo(
             session_id=session_id,
             last_seq=events[-1].seq,
@@ -3333,7 +3429,7 @@ class Loom:
         reste. Avec aussi les fichiers que l'appel désigne, et si un aperçu
         existe. Vide si rien n'attend.
         """
-        actor = self._actor(user)
+        actor = await self._acting(user)
         tenant = tenant_id or actor.tenant
         details: list[ApprovalDetail] = []
         for owner, request in await self._examined(run_id, call_id, session_id=session_id, tenant=tenant, actor=actor):
@@ -3370,7 +3466,7 @@ class Loom:
         ``approval_details`` ; ``UnknownApproval`` si l'appel n'attend pas ;
         ``ApprovalFileRefused`` si le fichier ne peut pas être servi.
         """
-        actor = self._actor(user)
+        actor = await self._acting(user)
         tenant = tenant_id or actor.tenant
         ((owner, request),) = await self._examined(run_id, call_id, session_id=session_id, tenant=tenant, actor=actor, one=True)
         tool = self._approval_tool(owner.agent, tenant, request.tool_name)
@@ -3406,7 +3502,7 @@ class Loom:
         défaut) ; au-delà du délai, le rendu en cours finit dans son fil, et son
         résultat est perdu. Droits comme ``approval_details``.
         """
-        actor = self._actor(user)
+        actor = await self._acting(user)
         tenant = tenant_id or actor.tenant
         ((owner, request),) = await self._examined(run_id, call_id, session_id=session_id, tenant=tenant, actor=actor, one=True)
         tool = self._approval_tool(owner.agent, tenant, request.tool_name)
@@ -3839,7 +3935,7 @@ class Loom:
         ``CancelledError``, ou ``TimeoutError`` sous ``asyncio.timeout``.
         L'appelant ne reçoit pas le booléen ; le journal dit ce qu'il en est.
         """
-        actor = self._actor(user)
+        actor = await self._acting(user)
         tenant_id = tenant_id or actor.tenant
         self._require_on_run(actor, "cancel", await self.state(run_id, session_id=session_id, tenant_id=tenant_id))
         stopping = asyncio.create_task(self._cancel(run_id, session_id=session_id, tenant_id=tenant_id, by=actor.user, via=actor.via))
@@ -3930,7 +4026,7 @@ class Loom:
             call_id,
             session_id=session_id,
             tenant_id=tenant_id,
-            actor=self._actor(user),
+            actor=await self._acting(user),
             action="approve",
             amend=arguments is not None,
             payload=lambda asked, signed: ApprovalGranted(
@@ -3969,7 +4065,7 @@ class Loom:
             call_id,
             session_id=session_id,
             tenant_id=tenant_id,
-            actor=self._actor(user),
+            actor=await self._acting(user),
             action="reject",
             payload=lambda asked, signed: ApprovalRejected(
                 call_id=asked.call_id,
@@ -4116,7 +4212,7 @@ class Loom:
         Une réponse n'est pas une approbation : elle ne tranche aucune demande
         d'approbation du même run.
         """
-        actor = self._actor(user)
+        actor = await self._acting(user)
         tenant_id = tenant_id or actor.tenant
         reply = QuestionReply(
             answers=None if answers is None else tuple(tuple(a) for a in answers),
@@ -4243,7 +4339,7 @@ class Loom:
         un ``state`` refusé, ``StateRefused`` ; un utilisateur sans les droits,
         ``AccessDenied`` (voir ``run``).
         """
-        actor = self._actor(user)
+        actor = await self._acting(user)
         caller, who = await self._admitted(agent, context, tenant, actor)
         if trigger is None:
             # Comme ``run`` : un message dans une session où une question de cet agent
@@ -4333,7 +4429,7 @@ class Loom:
         pas une réponse de modèle.
         """
         spec = self.trigger_spec(name)
-        actor = self._actor(user)
+        actor = await self._acting(user)
         tenant = tenant_id or actor.tenant
         require(actor, "run", agent=self._agents.get(spec.agent), tenant=tenant)
         values: dict[str, JsonValue] = {

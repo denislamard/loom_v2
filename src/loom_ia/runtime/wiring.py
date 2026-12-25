@@ -51,6 +51,7 @@ import os
 import ssl
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, cast
@@ -1506,11 +1507,13 @@ class SharedSecurity:
         config: La config, avec la part du cache si elle est valide.
         part: La part du cache ; ``None`` sans cache valide.
         cache: Le cache ; ``None`` en sécurité locale, ou sans clé d'instance.
+        applied_at: Quand la part du cache y a été écrite, donc appliquée ; ``None`` sans part.
     """
 
     config: LoomConfig
     part: SecuritySyncPayload | None = None
     cache: SecurityCache | None = None
+    applied_at: datetime | None = None
 
 
 def shared_security(config: LoomConfig, environ: Mapping[str, str] | None = None) -> SharedSecurity:
@@ -1550,12 +1553,23 @@ def shared_security(config: LoomConfig, environ: Mapping[str, str] | None = None
     except PartRefused as error:
         logger.warning("Sécurité partagée : cache %s écarté, traité comme absent — %s", cache.path, error)
         return SharedSecurity(config, cache=cache)
-    logger.info("Sécurité partagée : version %d relue du cache", part.version)
+    applied_at = cache.written_at()
+    if applied_at is None:
+        logger.info("Sécurité partagée : version %d relue du cache", part.version)
+    else:
+        from loom_ia.console.shared import age_said
+
+        logger.info(
+            "Sécurité partagée : version %d relue du cache, gardée depuis %s (%s)",
+            part.version,
+            age_said((datetime.now(UTC) - applied_at).total_seconds()),
+            applied_at.strftime("%Y-%m-%d %H:%M UTC"),
+        )
     # Une config déjà complétée par ce cache (``with_shared_security`` puis ``Loom``)
     # déclare les utilisateurs de la part, pas une sécurité de départ : rien n'est ignoré.
     if config.security.seeded and completed.security != config.security:
         logger.warning("Sécurité partagée : loom.yaml déclare des rôles, utilisateurs ou clés, ignorés : la sécurité vient du cache (version %d)", part.version)
-    return SharedSecurity(completed, part, cache)
+    return SharedSecurity(completed, part, cache, applied_at)
 
 
 def create_console(

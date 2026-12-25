@@ -3,7 +3,10 @@
 
 import asyncio
 import json
+import os
 import stat
+import time
+from collections.abc import Awaitable
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +17,7 @@ pytest.importorskip("cryptography", reason="extra 'console' absent")
 
 from conftest import DEV, EVERYTHING, ConfigFactory, demo_agent
 
-from loom_ia.access import Loom, with_shared_security
+from loom_ia.access import AccessDenied, Loom, with_shared_security
 from loom_ia.access.cli import console as console_cli
 from loom_ia.access.cli.main import main
 from loom_ia.agents.spec import AgentAccess
@@ -34,9 +37,11 @@ from loom_ia.console.contract import (
 )
 from loom_ia.console.shared import (
     CACHE_FILE,
+    FRESH_PART_TIMEOUT,
     PartRefused,
     SecurityCache,
     access_of,
+    age_said,
     applied,
     check_part,
     compared,
@@ -627,3 +632,182 @@ async def test_with_shared_security_gives_the_cache_or_leaves_a_local_config(dem
     SecurityCache.of(path.parent, "atelier", KEY).write(part(4))
     config = await with_shared_security(load_config(path), ENV)
     assert [user.id for user in config.security.users] == [DEV, "paul", "console-gateway"]
+
+
+# --- Part du jour : un utilisateur inconnu attend la part que la console envoie à chaque connexion ----
+
+LEA = (
+    SecurityUser(id=DEV, roles=("owner",)),
+    SecurityUser(id="paul", roles=("lecteur",)),
+    SecurityUser(id="console-gateway", roles=("console",)),
+    SecurityUser(id="lea", roles=("owner",)),
+)
+"""La part du jour : ``lea`` a été créée dans la console pendant que l'instance était arrêtée."""
+
+
+async def _kept(demo: ConfigFactory, version: int = 6) -> None:
+    """Un premier démarrage : la part de la console est appliquée et gardée dans le cache."""
+    async with FakeConsole(key=KEY, security=part(version)) as fake:
+        async with Loom.from_config(demo(profile="dev", security=SHARED, console=section(fake.url)), environ=ENV) as loom:
+            await loom.start_console()
+            async with asyncio.timeout(5):
+                await fake.wait_for("security")
+
+
+async def _timed(call: Awaitable[object]) -> tuple[float, object]:
+    """La durée d'un appel, et son résultat ou le refus qu'il lève."""
+    started = time.monotonic()
+    try:
+        outcome: object = await call
+    except AccessDenied as refusal:
+        outcome = refusal
+    return time.monotonic() - started, outcome
+
+
+@pytest.mark.parametrize(
+    ("seconds", "said"),
+    [
+        (-5, "moins d'une minute"),
+        (59, "moins d'une minute"),
+        (60, "1 min"),
+        (3599, "59 min"),
+        (3 * 3600 + 5 * 60, "3 h 05"),
+        (2 * 86400 + 4 * 3600 + 59, "2 j 4 h"),
+    ],
+)
+def test_an_age_is_said_in_a_few_words(seconds: float, said: str) -> None:
+    assert age_said(seconds) == said
+
+
+async def test_a_user_made_while_the_instance_was_stopped_waits_for_the_part_of_the_day(demo: ConfigFactory, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("INFO")
+    await _kept(demo)
+    async with FakeConsole(key=KEY) as fake:  # elle répond, mais sa part tarde
+        async with Loom.from_config(demo(profile="dev", security=SHARED, console=section(fake.url)), environ=ENV) as loom:
+            assert await loom.start_console(), "le cache suffit pour démarrer"
+            assert "lea" not in {user.id for user in loom.config.security.users}
+            asked = asyncio.create_task(_timed(loom.run("demo", "Combien font 2 + 2 ?", user="lea")))
+            await asyncio.sleep(0.3)
+            assert not asked.done(), "l'appel attend la part du jour au lieu d'être refusé sur le cache"
+            await fake.sync(part(7, users=LEA))
+            async with asyncio.timeout(5):
+                waited, outcome = await asked
+    assert not isinstance(outcome, AccessDenied), outcome
+    assert 0.3 <= waited < FRESH_PART_TIMEOUT
+    assert "utilisateur 'lea' inconnu de la part appliquée — part du jour de la console attendue" in caplog.text
+
+
+async def test_a_known_user_never_waits_for_the_part_of_the_day(demo: ConfigFactory) -> None:
+    await _kept(demo)
+    async with FakeConsole(key=KEY) as fake:
+        async with Loom.from_config(demo(profile="dev", security=SHARED, console=section(fake.url)), environ=ENV) as loom:
+            await loom.start_console()
+            waited, outcome = await _timed(loom.run("demo", "Combien font 2 + 2 ?", user=DEV))
+    assert not isinstance(outcome, AccessDenied), outcome
+    assert waited < 1.0
+
+
+async def test_without_the_console_an_unknown_user_is_refused_at_the_end_of_the_wait_then_at_once(
+    demo: ConfigFactory, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("loom_ia.console.shared.FRESH_PART_TIMEOUT", 0.5)
+    await _kept(demo)
+    config = demo(profile="dev", security=SHARED, console=section("ws://127.0.0.1:9/loom"))
+    async with Loom.from_config(config, environ=ENV) as loom:
+        started = time.monotonic()
+        await loom.start_console(grace=0.1)
+        first, refused = await _timed(loom.run("demo", "Combien font 2 + 2 ?", user="lea"))
+        since_start = time.monotonic() - started
+        second, again = await _timed(loom.run("demo", "Combien font 2 + 2 ?", user="lea"))
+    assert isinstance(refused, AccessDenied) and "Utilisateur 'lea' inconnu" in str(refused)
+    assert 0.3 <= first and since_start < 1.5, "l'attente court depuis le lancement du canal, pas depuis l'appel"
+    assert isinstance(again, AccessDenied) and second < 0.2, "la fenêtre passée, le refus est immédiat, comme avant"
+    assert "utilisateur 'lea' inconnu de la version 6, appliquée il y a moins d'une minute ; aucune part reçue de la console depuis le démarrage" in caplog.text
+
+
+async def test_once_the_part_of_the_day_is_in_an_unknown_user_is_refused_at_once(demo: ConfigFactory, caplog: pytest.LogCaptureFixture) -> None:
+    async with FakeConsole(key=KEY, security=part(6)) as fake:
+        async with Loom.from_config(demo(profile="dev", security=SHARED, console=section(fake.url)), environ=ENV) as loom:
+            await loom.start_console()
+            async with asyncio.timeout(5):
+                await fake.wait_for("security")
+            waited, refused = await _timed(loom.run("demo", "Combien font 2 + 2 ?", user="lea"))
+    assert isinstance(refused, AccessDenied) and waited < 0.2
+    assert "inconnu de la version" not in caplog.text, "la part vient d'arriver : son âge n'a rien à dire"
+
+
+async def test_a_refused_part_of_the_day_ends_the_wait(demo: ConfigFactory) -> None:
+    await _kept(demo)
+    async with FakeConsole(key=KEY) as fake:
+        async with Loom.from_config(demo(profile="dev", security=SHARED, console=section(fake.url)), environ=ENV) as loom:
+            await loom.start_console()
+            asked = asyncio.create_task(_timed(loom.run("demo", "Combien font 2 + 2 ?", user="lea")))
+            await asyncio.sleep(0.2)
+            await fake.sync(part(7, users=(SecurityUser(id=DEV, roles=("owner",)),)))  # sans la passerelle : refusée
+            async with asyncio.timeout(5):
+                waited, refused = await asked
+    assert isinstance(refused, AccessDenied) and waited < 2.0
+
+
+async def test_a_new_connection_opens_the_wait_again(demo: ConfigFactory) -> None:
+    async with FakeConsole(key=KEY, security=part(6)) as fake:
+        async with Loom.from_config(demo(profile="dev", security=SHARED, console=section(fake.url)), environ=ENV) as loom:
+            await loom.start_console()
+            async with asyncio.timeout(5):
+                await fake.wait_for("security")
+            fake.security = None  # à la reconnexion, la part tardera
+            await fake.drop()
+            async with asyncio.timeout(10):
+                await fake.wait_for("hello", 2)
+            asked = asyncio.create_task(_timed(loom.run("demo", "Combien font 2 + 2 ?", user="lea")))
+            await asyncio.sleep(0.2)
+            assert not asked.done()
+            await fake.sync(part(7, users=LEA))
+            async with asyncio.timeout(5):
+                _, outcome = await asked
+    assert not isinstance(outcome, AccessDenied), outcome
+
+
+async def test_a_local_instance_refuses_an_unknown_user_at_once(demo: ConfigFactory) -> None:
+    async with FakeConsole(key=KEY) as fake:
+        async with Loom.from_config(demo(profile="dev", console=section(fake.url, commands={})), environ=ENV) as loom:
+            await loom.start_console()
+            waited, refused = await _timed(loom.run("demo", "Combien font 2 + 2 ?", user="lea"))
+    assert isinstance(refused, AccessDenied) and waited < 0.2
+
+
+async def test_a_shared_instance_without_channel_refuses_at_once_and_says_the_age_of_its_part(demo: ConfigFactory, caplog: pytest.LogCaptureFixture) -> None:
+    await _kept(demo)
+    config = demo(profile="dev", security=SHARED, console=section("ws://127.0.0.1:9/loom"))
+    async with Loom.from_config(config, environ=ENV) as loom:  # la librairie, sans start_console
+        waited, refused = await _timed(loom.run("demo", "Combien font 2 + 2 ?", user="lea"))
+    assert isinstance(refused, AccessDenied) and waited < 0.2
+    assert "inconnu de la version 6, appliquée il y a moins d'une minute ; canal vers la console non lancé" in caplog.text
+
+
+async def test_can_answers_at_once_for_an_unknown_user(demo: ConfigFactory) -> None:
+    await _kept(demo)
+    async with FakeConsole(key=KEY) as fake:
+        async with Loom.from_config(demo(profile="dev", security=SHARED, console=section(fake.url)), environ=ENV) as loom:
+            await loom.start_console()
+            started = time.monotonic()
+            assert not await loom.can("lea", "run", agent="demo")
+            assert time.monotonic() - started < 0.2, "une question d'affichage n'attend pas"
+
+
+async def test_the_log_says_how_long_the_part_read_from_the_cache_has_been_kept(demo: ConfigFactory, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("INFO")
+    await _kept(demo)
+    written = time.time() - (2 * 86400 + 3 * 3600 + 120)
+    os.utime(tmp_path / CACHE_FILE, (written, written))
+    config = demo(profile="dev", security=SHARED, console=section("ws://127.0.0.1:9/loom"))
+    async with Loom.from_config(config, environ=ENV) as loom:
+        assert "version 6 relue du cache, gardée depuis 2 j 3 h (" in caplog.text
+        applied = loom.security_applied_at
+        assert applied is not None and abs(applied.timestamp() - written) < 2
+        assert loom.security_heard_at is None, "la console n'a rien envoyé à ce process"
+        assert loom.apply_security(part(6)) == "same"
+        heard = loom.security_heard_at
+        assert heard is not None and loom.security_applied_at == applied, "une part identique est entendue, pas réappliquée"
+        assert loom.apply_security(part(7, users=LEA)) == "new"
+        assert loom.security_applied_at == loom.security_heard_at and loom.security_applied_at is not None and loom.security_applied_at >= heard

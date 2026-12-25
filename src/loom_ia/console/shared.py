@@ -27,6 +27,7 @@ import logging
 import os
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -65,6 +66,14 @@ CACHE_FILE: Final = Path(".loom") / "security.json"
 FIRST_PART_TIMEOUT: Final = 10.0
 """Attente de la première part sans cache valide, en secondes (décision Q-4 du référentiel)."""
 
+FRESH_PART_TIMEOUT: Final = 5.0
+"""Attente de la part du jour, en secondes, quand le canal vient d'être lancé ou de se connecter.
+
+La console envoie sa part à chaque connexion. Tant qu'elle n'est pas arrivée, un appel au nom d'un
+utilisateur que la part appliquée ne connaît pas l'attend, au plus jusqu'à ce délai compté depuis le
+lancement du canal ou la connexion ; ensuite, comme sans canal, il est refusé tout de suite.
+"""
+
 _HKDF_INFO: Final = b"loom security cache"
 """Contexte de la dérivation de la clé du cache, pour qu'elle ne serve à rien d'autre."""
 
@@ -74,6 +83,24 @@ type Received = Literal["same", "new", "older", "rewritten"]
 
 class PartRefused(ValueError):
     """Une part que loom n'applique pas : empreinte fausse, autre client, ou contrôle de la sécurité manqué."""
+
+
+def age_said(seconds: float) -> str:
+    """Une durée pour les logs : « moins d'une minute », « 12 min », « 3 h 05 », « 2 j 4 h ».
+
+    Args:
+        seconds: La durée, en secondes ; négative (horloge reculée), elle compte pour zéro.
+    """
+    minutes = int(max(seconds, 0.0) // 60)
+    if minutes < 1:
+        return "moins d'une minute"
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} h {minutes:02d}"
+    days, hours = divmod(hours, 24)
+    return f"{days} j {hours} h"
 
 
 def part_fingerprint(part: SecuritySyncPayload) -> str:
@@ -336,6 +363,17 @@ class SecurityCache:
         if part.version != version:
             return self._refused(f"version {part.version} scellée, {version} annoncée")
         return part
+
+    def written_at(self) -> datetime | None:
+        """Quand le cache a été écrit pour la dernière fois ; ``None`` sans fichier lisible.
+
+        Le cache n'est écrit qu'à l'application d'une part : c'est l'heure où l'instance a appliqué
+        celle qu'il garde.
+        """
+        try:
+            return datetime.fromtimestamp(self.path.stat().st_mtime, UTC)
+        except OSError:
+            return None
 
     def write(self, part: SecuritySyncPayload) -> None:
         """Remplace le cache par cette part : fichier temporaire puis renommage, droits ``0600``.
