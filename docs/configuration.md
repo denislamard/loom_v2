@@ -132,6 +132,26 @@ config:
 |---|---|---|---|---|
 | `workpath` | Dossier de travail de l'instance. S'y rapportent le journal, les artefacts, l'idempotence, `security.audit.path`, le stockage des clients, les données des outils fournis (`loom.sql`, `loom.excel`, `loom.memory`, `loom.local_files`, `forge`), le `cwd` des serveurs MCP, `server.mcp.file_roots`, et les modules Python voisins (`imports`, `python: module:attr`) : `imports: [tools.Wireframe]` se lit `<workpath>/tools/Wireframe`. Relatif au dossier de l'amorce ; en conteneur, un chemin absolu monté depuis l'hôte. Un profil peut le changer (`profiles.prod.workpath`). Il est protégé des outils fournis (on peut en exposer un sous-dossier, pas lui) ; `serve --reload` n'y surveille que les `.py`, s'il n'est pas sous le dossier de la config. Facultatif pour une config construite en Python : le dossier courant. | chemin | **obligatoire** | `workpath: .` ; `workpath: /loom-data` |
 
+### Garder `workpath` d'un déploiement à l'autre
+
+Ce que loom range sous `workpath` et qui doit survivre à un déploiement :
+
+| Fichier | Rôle | S'il est perdu |
+|---|---|---|
+| `.loom/security.json` | En [sécurité partagée](#security), la dernière part reçue de la console, scellée. Lu au démarrage seulement. | Au démarrage suivant, loom attend la part de la console (10 s). Sans console joignable ni sécurité de départ dans `loom.yaml` : arrêt en profil `prod`, aucun utilisateur dans les autres profils. |
+| `.loom/console/instance_id` | L'identifiant de l'instance, quand `console.instance_id` n'est pas déclaré. | Un nouvel identifiant est créé au démarrage suivant, et le cache scellé sous l'ancien est refusé. |
+| `security.audit.path` | Les refus d'accès. | L'historique des refus. |
+| Journal `jsonl` ou `sqlite`, artefacts `local`, données des outils | Sessions, fichiers des runs, mémoire. | Les sessions et leurs fichiers. |
+
+Un conteneur sans volume, ou une application Clever Cloud, reçoit un disque neuf à chaque déploiement : `workpath` y est monté depuis un stockage gardé. Avec Docker, un volume (`workpath: /loom-data`). Chez Clever Cloud (application Python, pas Docker), un FS Bucket : `CC_FS_BUCKET=/<dossier>:<hôte du bucket>`, où le dossier est relatif à la racine de l'application et ne contient aucun fichier du dépôt ; un `workpath` relatif à l'amorce désigne alors le même dossier en local et en production.
+
+Sur un montage réseau partagé par plusieurs process ou plusieurs machines (un FS Bucket pendant un déploiement, où l'ancienne et la nouvelle instance tournent ensemble) :
+
+- **`security.json` ne dépend pas du système de fichiers.** Il est remplacé par un fichier temporaire puis un renommage, sans verrou, et son sceau authentifie l'instance et la version : un fichier coupé, mélangé ou d'une autre clé est refusé, traité comme absent et signalé dans les logs. Une écriture ratée ne donne jamais de mauvais droits ; au pire, un démarrage attend la console. Deux process qui reçoivent la même part écrivent le même fichier, le dernier renommage gagne.
+- **Déclarer `console.instance_id`** : sans lui, chaque machine qui démarre sur un dossier neuf crée le sien.
+- **Les verrous de fichier ne valent souvent que sur une machine** (c'est le cas d'un FS Bucket). Le fichier d'audit et le journal `jsonl` en prennent un à chaque écriture ; `sqlite` aussi. Sur un tel montage, le journal va dans Postgres (`storage.events.backend: postgres`), et deux machines qui écrivent un refus au même instant peuvent mêler deux lignes du fichier d'audit.
+- **Pas de montage asynchrone** (`:async` d'un FS Bucket) : une coupure réseau peut y perdre ou abîmer le fichier en cours d'écriture.
+
 ## `profiles`
 
 | Clé | Rôle et impact | Valeurs | Défaut | Exemple |
@@ -463,7 +483,7 @@ security:
 
 `api_keys[].tenant` n'existe plus (2.0.17) : le client vient de l'utilisateur.
 
-**Sécurité partagée** (2.0.25, `security.source: console`) : les rôles, les utilisateurs et les clés d'API viennent de la console d'administration (Heddlo), qui les tient dans son référentiel et envoie à l'instance sa part par le canal (message `security.sync`), avec la clé d'instance de `console.key_env`. loom contrôle la part comme cette section, l'applique à chaud (sans redémarrage) et la garde dans `<workpath>/.loom/security.json`, scellé en AES-256-GCM par une clé tirée de la clé d'instance : le cache ne se lit ni ne se falsifie sans elle.
+**Sécurité partagée** (2.0.25, `security.source: console`) : les rôles, les utilisateurs et les clés d'API viennent de la console d'administration (Heddlo), qui les tient dans son référentiel et envoie à l'instance sa part par le canal (message `security.sync`), avec la clé d'instance de `console.key_env`. loom contrôle la part comme cette section, l'applique à chaud (sans redémarrage) et la garde dans `<workpath>/.loom/security.json`, scellé en AES-256-GCM par une clé tirée de la clé d'instance : le cache ne se lit ni ne se falsifie sans elle. Ce fichier est ce qui permet à loom de démarrer sans la console : en production, `workpath` est sur un stockage gardé ([Garder `workpath` d'un déploiement à l'autre](#garder-workpath-dun-déploiement-à-lautre)).
 
 ```yaml
 security:

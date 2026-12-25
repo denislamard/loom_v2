@@ -2,6 +2,12 @@
 
 Les versions sont listées de la plus récente à la plus ancienne. Une ligne marquée ⚠ change un comportement visible.
 
+## 2.0.30 - non publiée
+
+### Documentation
+
+- `docs/configuration.md`, [`workpath`](docs/configuration.md#workpath) : « Garder `workpath` d'un déploiement à l'autre ». Ce que loom y range et ce que coûte sa perte (`.loom/security.json` de la sécurité partagée, l'identifiant d'instance, l'audit), le montage sur un stockage gardé (volume Docker, FS Bucket de Clever Cloud), et ce qui vaut sur un montage réseau partagé par plusieurs process : le sceau du cache, `console.instance_id`, les verrous de fichier, le mode asynchrone. Aucun changement de code.
+
 ## 2.0.29 - publiée
 
 ### SDK `anthropic` 2.x (docs/analyse-sdk-anthropic-2.md, lots 1 et 2)
